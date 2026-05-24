@@ -1,0 +1,207 @@
+-- Configuration
+local GROUP_ID = 9959763      -- Opposer VR Group ID
+local DISTANCE_FROM_HEAD = 3 -- How many studs in front
+local VERTICAL_OFFSET = 0.6    -- Hovers slightly above the head
+local FOLLOW_SPEED = 0.1       -- Speed of following (0.1 = smooth slide, 1 = instant)
+local DISPLAY_TIME = 2         -- How long an entry stays before fading
+local MAX_LINES = 4              -- Maximum number of lines to show at once
+
+-- Text Colors
+local COLOR_LETHAL = Color3.fromRGB(220, 20, 20)     -- Light Blood Red for Lethal
+local COLOR_REPUTABLE = Color3.fromRGB(180, 50, 255) -- Purple for Reputable
+local COLOR_STAFF = Color3.fromRGB(0, 180, 255)      -- Light/Cyan Blue for Staff
+local COLOR_MEMBER = Color3.fromRGB(0, 255, 100)     -- Bright Green for Group Members
+local COLOR_NOT_IN_GROUP = Color3.fromRGB(180, 180, 180) -- Light Grey for Non-Group Members
+local COLOR_LEAVE = Color3.fromRGB(125, 125, 125)      -- Darker Red for Leaves
+
+-- Staff Rank List
+local STAFF_RANKS = {
+    ["Moderator"] = true,
+    ["Administrator"] = true,
+    ["Tournament Host"] = true,
+    ["Developer"] = true,
+    ["Trial Moderator"] = true,
+    ["Insider"] = true,
+    ["Contributor"] = true,
+    ["Contributor+"] = true
+}
+
+-- Get core service references
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local localPlayer = Players.LocalPlayer
+
+-- Global tracking variables
+local currentHead = nil
+local part = nil
+local textLabel = nil
+local eventLog = {}
+local playerRankCache = {}
+local isInitializing = true 
+
+-- 1. Create or Refresh the Display Elements
+local function setupDisplay()
+    if part then pcall(function() part:Destroy() end) end
+
+    local character = localPlayer.Character or localPlayer.CharacterAdded:Wait()
+    currentHead = character:WaitForChild("Head", 10)
+
+    if not currentHead then
+        warn("[OVR] Head not found.")
+        return
+    end
+
+    part = Instance.new("Part")
+    part.Size = Vector3.new(1, 1, 1)
+    part.Transparency = 1
+    part.CanCollide = false
+    part.Anchored = true
+    part.Name = "ModSuggestionDisplay"
+    part.CFrame = currentHead.CFrame * CFrame.new(0, VERTICAL_OFFSET, -DISTANCE_FROM_HEAD)
+    part.Parent = workspace
+
+    local billboard = Instance.new("BillboardGui")
+    billboard.Size = UDim2.new(0, 800, 0, 150) 
+    billboard.Adornee = part
+    billboard.AlwaysOnTop = true
+    billboard.ResetOnSpawn = false
+    billboard.Parent = part
+
+    textLabel = Instance.new("TextLabel")
+    textLabel.Size = UDim2.new(1, 0, 1, 0)
+    textLabel.BackgroundTransparency = 1
+    textLabel.Text = "" 
+    textLabel.TextColor3 = Color3.fromRGB(255, 255, 255) 
+    textLabel.TextSize = 16 -- Changed from 34 to 24 for smaller text
+    textLabel.Font = Enum.Font.SourceSansBold
+    textLabel.TextWrapped = true
+    textLabel.TextScaled = false
+    textLabel.RichText = true 
+    textLabel.Parent = billboard
+end
+
+-- 2. Stacking Log Engine
+local function updateDisplay()
+    if not textLabel then return end
+    local textLines = {}
+    for _, logEntry in ipairs(eventLog) do
+        table.insert(textLines, logEntry.text)
+    end
+    
+    textLabel.Text = table.concat(textLines, "\n")
+    textLabel.TextTransparency = 0
+end
+
+local function addLog(message, color)
+    local hexColor = string.format("#%.2X%.2X%.2X", color.R * 255, color.G * 255, color.B * 255)
+    local formattedMessage = string.format("<font color=\"%s\">%s</font>", hexColor, message)
+
+    local entry = { text = formattedMessage, timestamp = tick() }
+    table.insert(eventLog, entry)
+    
+    if #eventLog > MAX_LINES then
+        table.remove(eventLog, 1)
+    end
+    
+    updateDisplay()
+    
+    task.spawn(function()
+        task.wait(DISPLAY_TIME)
+        
+        local index = table.find(eventLog, entry)
+        if index then
+            table.remove(eventLog, index)
+            if #eventLog == 0 then
+                if textLabel then
+                    local tweenInfo = TweenInfo.new(2.0, Enum.EasingStyle.Linear, Enum.EasingDirection.Out)
+                    local fadeTween = TweenService:Create(textLabel, tweenInfo, {TextTransparency = 1})
+                    fadeTween:Play()
+                end
+            else
+                updateDisplay()
+            end
+        end
+    end)
+end
+
+-- 3. Dynamic Join/Leave Tracking Processors
+local function processPlayer(player)
+    if player == localPlayer then return end
+    
+    local rankName = "Guest"
+    pcall(function()
+        rankName = player:GetRoleInGroup(GROUP_ID)
+    end)
+    
+    if rankName == "Guest" or rankName == "" then
+        rankName = "Opposer"
+    end
+    
+    playerRankCache[player.UserId] = rankName
+    
+    local message = string.format("[+] %s joined (%s)", player.Name, rankName)
+    
+    -- Color routing system
+    if rankName == "Lethal" then
+        addLog(message, COLOR_LETHAL)
+    elseif rankName == "Reputable" then
+        addLog(message, COLOR_REPUTABLE)
+    elseif STAFF_RANKS[rankName] then
+        addLog(message, COLOR_STAFF)
+    elseif rankName == "Group Member" then
+        addLog(message, COLOR_MEMBER)
+    else
+        addLog(message, COLOR_NOT_IN_GROUP) -- Changed fallback from white to light grey
+    end
+end
+
+local function processRemoval(player)
+    if player == localPlayer then return end
+    
+    local rankName = playerRankCache[player.UserId] or "Opposer"
+    playerRankCache[player.UserId] = nil 
+    
+    local message = string.format("[-] %s left (%s)", player.Name, rankName)
+    addLog(message, COLOR_LEAVE)
+end
+
+-- 4. Follow Logic
+RunService.Heartbeat:Connect(function()
+    if not currentHead or not currentHead.Parent or not part or not part.Parent then
+        return
+    end
+    
+    local targetCFrame = currentHead.CFrame * CFrame.new(0, VERTICAL_OFFSET, -DISTANCE_FROM_HEAD)
+    part.CFrame = part.CFrame:Lerp(targetCFrame, FOLLOW_SPEED)
+end)
+
+-- 5. Persistent Connections Setup
+Players.PlayerAdded:Connect(processPlayer)
+Players.PlayerRemoving:Connect(processRemoval)
+
+localPlayer.CharacterAdded:Connect(function()
+    if isInitializing then return end
+    task.wait(0.5) 
+    setupDisplay()
+    updateDisplay() 
+end)
+
+setupDisplay()
+isInitializing = false 
+
+-- Initial player scan to cache current room ranks
+for _, player in ipairs(Players:GetPlayers()) do
+    if player ~= localPlayer then
+        task.spawn(function()
+            local rankName = "Guest"
+            pcall(function()
+                rankName = player:GetRoleInGroup(GROUP_ID)
+            end)
+            if rankName == "Guest" or rankName == "" then
+                rankName = "Opposer"
+            end
+            playerRankCache[player.UserId] = rankName
+        end)
+    end
+end
